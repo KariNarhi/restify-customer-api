@@ -3,11 +3,11 @@
  */
 
 import errors from "restify-errors";
-import rjwt from "restify-jwt-community";
 import mongoose from "mongoose";
 import type { Request, Response, Server } from "restify";
 import Customer from "../models/Customer.ts";
-import config from "../config/config.ts";
+import { internalError } from "../lib/internal-error.ts";
+import requireToken from "../middleware/require-token.ts";
 
 /** Body of POST /customers. PUT /customers/:id takes any part of it. */
 export interface CustomerInput {
@@ -25,6 +25,40 @@ const UPDATABLE_FIELDS: readonly (keyof CustomerInput)[] = [
   "email",
   "balance",
 ];
+
+/** Customers per page, unless the request asks for another number. */
+const DEFAULT_LIMIT = 20;
+/** Most customers a request can ask for. */
+const MAX_LIMIT = 100;
+/** Highest page number, which keeps the number of skipped records sensible. */
+const MAX_PAGE = 1_000_000_000;
+
+/**
+ * Reads a positive whole number from the query string.
+ *
+ * @param query Parsed query string
+ * @param name Parameter name
+ * @param fallback Value when the parameter is absent
+ * @param max Largest accepted value
+ * @throws {errors.BadRequestError} If the value isn't between 1 and max
+ */
+const queryNumber = (
+  query: URLSearchParams,
+  name: string,
+  fallback: number,
+  max: number
+): number => {
+  const text = query.get(name);
+  if (text === null) return fallback;
+
+  const value = Number(text);
+  if (!/^\d+$/.test(text) || value < 1 || value > max) {
+    throw new errors.BadRequestError(
+      `${name} must be a whole number from 1 to ${max}`
+    );
+  }
+  return value;
+};
 
 /**
  * @param id Id from the request path
@@ -58,26 +92,43 @@ const toHttpError = (err: unknown, id?: string): errors.HttpError => {
   ) {
     return new errors.BadRequestError(err.message);
   }
-  return new errors.InternalError(String(err));
+  return internalError(err);
 };
 
 /**
  * Registers the customer endpoints. Reading is public. Writing requires a token:
- * the rjwt middleware verifies it before the handler runs.
+ * requireToken verifies it before the handler runs.
  *
  * @param server Server to add the routes to
  */
 const customerRoutes = (server: Server): void => {
   /**
-   * GET /customers - lists all customers. No token required.
+   * GET /customers - lists customers a page at a time. No token required.
    *
-   * Success: 200 with an array of {@link Customer}
+   * Query: page (default 1) and limit (default 20, at most 100)
+   * Success: 200 with an array of {@link Customer}, oldest first. The header
+   * X-Total-Count holds the number of all customers
    *
+   * @throws {errors.BadRequestError} 400, invalid page or limit
    * @throws {errors.InternalError} 500, database failure
    */
   server.get("/customers", async (req: Request, res: Response) => {
     try {
-      const customers = await Customer.find({});
+      const query = new URLSearchParams(req.getQuery());
+      const page = queryNumber(query, "page", 1, MAX_PAGE);
+      const limit = queryNumber(query, "limit", DEFAULT_LIMIT, MAX_LIMIT);
+
+      // Fetch the page and the total at the same time. Sorting by _id keeps the
+      // pages stable
+      const [customers, total] = await Promise.all([
+        Customer.find({})
+          .sort({ _id: 1 })
+          .skip((page - 1) * limit)
+          .limit(limit),
+        Customer.countDocuments(),
+      ]);
+
+      res.header("X-Total-Count", String(total));
       res.send(customers);
     } catch (err) {
       throw toHttpError(err);
@@ -115,7 +166,7 @@ const customerRoutes = (server: Server): void => {
    */
   server.post(
     "/customers",
-    rjwt({ secret: config.JWT_SECRET }),
+    requireToken,
     async (req: Request, res: Response) => {
       // Check for JSON
       if (!req.is("application/json")) {
@@ -156,7 +207,7 @@ const customerRoutes = (server: Server): void => {
    */
   server.put(
     "/customers/:id",
-    rjwt({ secret: config.JWT_SECRET }),
+    requireToken,
     async (req: Request, res: Response) => {
       // Check for JSON
       if (!req.is("application/json")) {
@@ -199,7 +250,7 @@ const customerRoutes = (server: Server): void => {
    */
   server.del(
     "/customers/:id",
-    rjwt({ secret: config.JWT_SECRET }),
+    requireToken,
     async (req: Request, res: Response) => {
       try {
         // The result is null when there was nothing to delete

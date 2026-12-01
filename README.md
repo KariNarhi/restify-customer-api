@@ -15,6 +15,7 @@ It is a REST API for managing customers (name, email and balance) stored in Mong
 - [validator](https://github.com/validatorjs/validator.js) for email format checks
 - [Vitest](https://vitest.dev/) and [mongodb-memory-server](https://github.com/typegoose/mongodb-memory-server) for testing
 - [Dotenvx](https://dotenvx.com/) for loading settings from `.env`
+- [Pino](https://getpino.io/) for logging
 
 ## Getting started
 
@@ -39,7 +40,7 @@ cp .env.example .env
 
 ```sh
 MONGODB_URI=mongodb://127.0.0.1:27017/customer_api
-JWT_SECRET=replace-with-a-long-random-string
+JWT_SECRET=replace-with-a-random-string-of-32-or-more-characters
 ```
 
 You can generate a secret with:
@@ -76,12 +77,25 @@ Set these in `.env` or as environment variables. Environment variables take prec
 | `MONGODB_URI` | Required | MongoDB connection string             |
 | `JWT_SECRET`  | Required | Secret used to sign and verify tokens |
 
+`JWT_SECRET` must be at least 32 characters long. Two more settings are optional:
+
+| Variable          | Default | Description                                                          |
+| ----------------- | ------- | -------------------------------------------------------------------- |
+| `AUTH_RATE_LIMIT` | `10`    | Requests per minute per client to `/auth` and to `/register`, `0` off |
+| `TRUST_PROXY`     | `false` | Set to `true` behind one reverse proxy, to use `X-Forwarded-For`      |
+| `CORS_ORIGINS`    | Empty   | Comma-separated browser origins allowed to call the API, `*` for any  |
+| `LOG_LEVEL`       | `info`  | `fatal`, `error`, `warn`, `info`, `debug`, `trace` or `silent`        |
+
+The app logs one JSON object per line, including each request's method, path, status and duration. `npm run dev` formats the output for reading.
+
 ## API endpoints
 
 | Method   | Path             | Token required | Body                                               | Success response                 |
 | -------- | ---------------- | -------------- | -------------------------------------------------- | -------------------------------- |
+| `GET`    | `/health`        | No             |                                                    | `200` with `{ status }`          |
 | `POST`   | `/register`      | No             | `email`, `password`                                | `201`                            |
 | `POST`   | `/auth`          | No             | `email`, `password`                                | `200` with `{ iat, exp, token }` |
+| `POST`   | `/logout`        | Yes            |                                                    | `204`                            |
 | `GET`    | `/customers`     | No             |                                                    | `200` with a list of customers   |
 | `GET`    | `/customers/:id` | No             |                                                    | `200` with one customer          |
 | `POST`   | `/customers`     | Yes            | `name`, `email`, `balance` (optional, default `0`) | `201`                            |
@@ -92,7 +106,9 @@ Set these in `.env` or as environment variables. Environment variables take prec
 - Send the token in the header `Authorization: Bearer <token>`.
 - Email addresses must be valid. User emails are case-insensitive and can be registered only once.
 - Passwords need at least 8 characters and at most 72 bytes.
-- A token is valid for 15 minutes. It contains the user's id (`sub`) and email.
+- A token is valid for 15 minutes. It contains the user's id (`sub`), email and a token id (`jti`).
+- `POST /logout` revokes the token it is called with. Other tokens of the same user stay valid.
+- `GET /customers` takes `?page=` (default 1) and `?limit=` (default 20, at most 100). The `X-Total-Count` response header holds the total.
 - Customers also have `createdAt` and `updatedAt` timestamps, set automatically.
 - Only `name`, `email` and `balance` can be updated. Other fields are ignored.
 
@@ -102,6 +118,8 @@ Set these in `.env` or as environment variables. Environment variables take prec
 | `401`        | Missing or invalid token, or wrong email or password        |
 | `404`        | No customer with that id                                    |
 | `409`        | Email is already registered                                 |
+| `429`        | Too many logins or registrations                            |
+| `500`        | Unexpected error. Details are only in the server log        |
 
 If your database has users from an earlier version of this app:
 
@@ -152,6 +170,32 @@ List customers:
 curl http://localhost:3000/customers
 ```
 
+## Deployment
+
+This is a practice app and isn't deployed anywhere. There is no build step, because Node runs the TypeScript files directly.
+
+With Docker (the Docker files have not been built or run yet):
+
+```sh
+docker build -t customer-api .
+docker run -p 3000:3000 \
+  -e MONGODB_URI="mongodb://host.docker.internal:27017/customer_api" \
+  -e JWT_SECRET="your-secret-of-32-or-more-characters" \
+  customer-api
+```
+
+Without Docker:
+
+```sh
+npm ci --omit=dev
+npm start
+```
+
+- The app serves plain HTTP. Terminate HTTPS at a reverse proxy or the hosting platform.
+- Use a MongoDB with authentication and TLS.
+- `GET /health` returns `503` while the database is disconnected.
+- On `SIGTERM` or `SIGINT` the app finishes running requests and closes the database connection.
+
 ## Project structure
 
 ```
@@ -161,8 +205,11 @@ auth.ts             Checks email and password
 config/config.ts    Settings from environment variables
 config/load-env.ts  Loads .env with Dotenvx
 config/db_setup.ts  Connects to MongoDB
-models/             Mongoose models: Customer and User
-routes/             Endpoints for customers and users
+models/             Mongoose models: Customer, User and RevokedToken
+routes/             Endpoints for customers, users and the health check
+middleware/         CORS, rate limiting and the token check
+lib/                Logger and hiding of internal error details
+Dockerfile          Production container image
 types/              Type declarations for packages that have none
 test/               Vitest tests for the endpoints
 ```
@@ -172,6 +219,8 @@ test/               Vitest tests for the endpoints
 This is an exercise and is not ready for production use:
 
 - Registration is open, so anyone who can reach the API can create a user and then change customer data.
+- There is no way to revoke all of a user's tokens at once.
+- The rate limit is kept in memory, separately in each running instance.
 
 ## License
 

@@ -7,6 +7,9 @@ import type { HydratedDocument } from "mongoose";
 import User from "./models/User.ts";
 import type { User as UserFields } from "./models/User.ts";
 
+/** The credentials don't match a user. Other errors mean something broke. */
+export class AuthenticationError extends Error {}
+
 /**
  * Checks login credentials against the stored user.
  *
@@ -17,7 +20,8 @@ import type { User as UserFields } from "./models/User.ts";
  * @param password Plain-text password from the request body, likewise
  * @returns The matching user document, including the password hash. Don't send
  *   it to clients
- * @throws {Error} "Authentication failed" if the credentials don't match
+ * @throws {AuthenticationError} If the credentials don't match
+ * @throws {Error} If the database or the hash comparison fails
  */
 export const authenticate = async (
   email: unknown,
@@ -35,5 +39,5 @@ export const authenticate = async (
     }
   }
 
-  throw new Error("Authentication failed");
+  throw new AuthenticationError("Authentication failed");
 };

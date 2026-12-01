@@ -4,6 +4,7 @@
 
 import mongoose from "mongoose";
 import config from "./config.ts";
+import logger from "../lib/logger.ts";
 
 /**
  * Opens the shared Mongoose connection that all models use.
@@ -12,7 +13,9 @@ import config from "./config.ts";
  */
 const connectDb = (): Promise<typeof mongoose> => {
   // Log errors that happen on the connection
-  mongoose.connection.on("error", (err) => console.log(err));
+  mongoose.connection.on("error", (err) =>
+    logger.error({ err }, "Database connection error")
+  );
 
   return mongoose.connect(config.MONGODB_URI);
 };

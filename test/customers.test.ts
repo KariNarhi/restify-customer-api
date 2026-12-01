@@ -56,7 +56,7 @@ describe("authentication", () => {
 
   it("allows reading without a token", async () => {
     const res = await app.request("GET", "/customers");
-    expect(res).toEqual({ status: 200, body: [] });
+    expect(res).toMatchObject({ status: 200, body: [] });
   });
 });
 

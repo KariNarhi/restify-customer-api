@@ -78,7 +78,13 @@ describe("POST /auth", () => {
     const payload = JSON.parse(
       Buffer.from(res.body.token.split(".")[1], "base64url").toString()
     );
-    expect(Object.keys(payload).sort()).toEqual(["email", "exp", "iat", "sub"]);
+    expect(Object.keys(payload).sort()).toEqual([
+      "email",
+      "exp",
+      "iat",
+      "jti",
+      "sub",
+    ]);
   });
 
   it("ignores the case of the email", async () => {

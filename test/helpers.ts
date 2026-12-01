@@ -3,6 +3,7 @@
  */
 
 import { MongoMemoryServer } from "mongodb-memory-server";
+import type { ServerOptions } from "../app.ts";
 
 /** Response of a request made by the tests. */
 export interface ApiResponse {
@@ -10,6 +11,8 @@ export interface ApiResponse {
   status: number;
   /** Parsed JSON body, or undefined when the body is empty */
   body: any;
+  /** Response headers */
+  headers: Headers;
 }
 
 /** Optional parts of a request. */
@@ -41,13 +44,22 @@ export interface TestApp {
   stop(): Promise<void>;
 }
 
-/** Starts a temporary MongoDB and the API on a free port. */
-export const startApp = async (): Promise<TestApp> => {
+/**
+ * Starts a temporary MongoDB and the API on a free port.
+ *
+ * @param options Server overrides. Rate limiting is off unless set here
+ */
+export const startApp = async (
+  options: ServerOptions = {}
+): Promise<TestApp> => {
   const mongod = await MongoMemoryServer.create();
 
   // Must be set before the config is loaded by the imports below
   process.env.MONGODB_URI = mongod.getUri("customer_api_test");
-  process.env.JWT_SECRET = "test-secret";
+  process.env.JWT_SECRET = "test-secret-that-is-at-least-32-characters";
+  process.env.AUTH_RATE_LIMIT = "0";
+  process.env.CORS_ORIGINS = "";
+  process.env.LOG_LEVEL = "silent";
 
   // Imported here rather than at the top, so that the variables above are set
   const { default: mongoose } = await import("mongoose");
@@ -60,7 +72,7 @@ export const startApp = async (): Promise<TestApp> => {
   await User.init();
 
   // Port 0 lets the system pick a free port
-  const server = createServer();
+  const server = createServer(options);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const url = `http://127.0.0.1:${server.address().port}`;
 
@@ -83,7 +95,11 @@ export const startApp = async (): Promise<TestApp> => {
     });
     // Some responses have no body, so read text first and parse only if present
     const text = await res.text();
-    return { status: res.status, body: text ? JSON.parse(text) : undefined };
+    return {
+      status: res.status,
+      body: text ? JSON.parse(text) : undefined,
+      headers: res.headers,
+    };
   };
 
   const getToken: TestApp["getToken"] = async () => {

@@ -2,17 +2,23 @@
  * @file Registration and login endpoints.
  *
  * Flow: register (stores a password hash) -> auth (returns a token) -> the token
- * is sent as "Authorization: Bearer <token>" to the protected customer routes.
+ * is sent as "Authorization: Bearer <token>" to the protected routes -> logout
+ * (revokes the token).
  */
 
+import { randomUUID } from "node:crypto";
 import errors from "restify-errors";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 import type { Request, Response, Server } from "restify";
 import User from "../models/User.ts";
-import { authenticate } from "../auth.ts";
+import RevokedToken from "../models/RevokedToken.ts";
+import { authenticate, AuthenticationError } from "../auth.ts";
 import config from "../config/config.ts";
+import { internalError } from "../lib/internal-error.ts";
+import rateLimit from "../middleware/rate-limit.ts";
+import requireToken from "../middleware/require-token.ts";
 
 /** Body of POST /register and POST /auth. */
 export interface Credentials {
@@ -28,6 +34,12 @@ export interface AuthResponse {
   exp: number;
   /** Signed JWT, sent back as a Bearer token */
   token: string;
+}
+
+/** The claims of a verified token that logout needs. */
+interface TokenClaims {
+  jti: string;
+  exp: number;
 }
 
 /** A request body before its values have been checked. */
@@ -48,8 +60,9 @@ const emailTaken = (): errors.HttpError =>
  * Registers the user endpoints.
  *
  * @param server Server to add the routes to
+ * @param limit Requests per minute per client on each route, 0 for no limit
  */
-const userRoutes = (server: Server): void => {
+const userRoutes = (server: Server, limit: number): void => {
   /**
    * POST /register - creates a user. No token required.
    *
@@ -60,8 +73,9 @@ const userRoutes = (server: Server): void => {
    * @throws {errors.BadRequestError} 400, invalid email or password
    * @throws {errors.ConflictError} 409, email already registered
    * @throws {errors.InternalError} 500, unexpected failure
+   * Too many requests get 429 from the rate limit
    */
-  server.post("/register", async (req: Request, res: Response) => {
+  server.post("/register", ...rateLimit(limit, config.TRUST_PROXY), async (req: Request, res: Response) => {
     // Check for JSON
     if (!req.is("application/json")) {
       throw new errors.InvalidContentError("Expects 'application/json'");
@@ -115,7 +129,7 @@ const userRoutes = (server: Server): void => {
       if (err instanceof mongoose.Error.ValidationError) {
         throw new errors.BadRequestError(err.message);
       }
-      throw new errors.InternalError(String(err));
+      throw internalError(err);
     }
   });
 
@@ -125,20 +139,24 @@ const userRoutes = (server: Server): void => {
    * Body: {@link Credentials}
    * Success: 200 {@link AuthResponse}
    *
-   * @throws {errors.UnauthorizedError} 401, for any failure
+   * @throws {errors.UnauthorizedError} 401, wrong email or password
+   * @throws {errors.InternalError} 500, unexpected failure
+   * Too many requests get 429 from the rate limit
    */
-  server.post("/auth", async (req: Request, res: Response) => {
+  server.post("/auth", ...rateLimit(limit, config.TRUST_PROXY), async (req: Request, res: Response) => {
     const { email, password }: Unchecked<Credentials> = req.body ?? {};
 
     try {
       // Authenticate user
       const user = await authenticate(email, password);
 
-      // Create the JWT. It holds only the user's id (sub) and email. The payload is
-      // readable by anyone, so never put the password hash in it
+      // Create the JWT. It holds only the user's id (sub), email and a unique
+      // token id (jti) for revoking it. The payload is readable by anyone, so
+      // never put the password hash in it
       const token = jwt.sign({ email: user.email }, config.JWT_SECRET, {
         subject: user._id.toString(),
         expiresIn: "15min",
+        jwtid: randomUUID(),
       });
 
       // Read the issue and expiry times back from the token for the response
@@ -146,8 +164,38 @@ const userRoutes = (server: Server): void => {
       const response: AuthResponse = { iat, exp, token };
       res.send(response);
     } catch (err) {
-      // Same response for every failure, with no details
-      throw new errors.UnauthorizedError("Authentication failed");
+      // Same response for any wrong credentials, with no details
+      if (err instanceof AuthenticationError) {
+        throw new errors.UnauthorizedError("Authentication failed");
+      }
+      throw internalError(err);
+    }
+  });
+
+  /**
+   * POST /logout - revokes the token used for this request. Token required.
+   * Other tokens of the same user stay valid.
+   *
+   * Success: 204
+   * A missing, invalid or revoked token gets 401 from the middleware
+   *
+   * @throws {errors.InternalError} 500, database failure
+   */
+  server.post("/logout", requireToken, async (req: Request, res: Response) => {
+    // Set by requireToken after verifying the token
+    const { jti, exp } = (req as Request & { user: TokenClaims }).user;
+
+    try {
+      // Upsert, so that two logouts at the same time both succeed
+      await RevokedToken.updateOne(
+        { jti },
+        // exp is in seconds, Date takes milliseconds
+        { jti, expiresAt: new Date(exp * 1000) },
+        { upsert: true }
+      );
+      res.send(204);
+    } catch (err) {
+      throw internalError(err);
     }
   });
 };

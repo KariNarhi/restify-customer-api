@@ -1,0 +1,15 @@
+node_modules
+npm-debug.log
+
+# Never copy local settings or secrets into the image
+.env
+.env.*
+!.env.example
+config/keys.js
+
+.git
+.claude
+test
+vitest.config.ts
+Dockerfile
+.dockerignore
